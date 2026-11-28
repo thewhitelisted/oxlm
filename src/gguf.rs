@@ -115,6 +115,44 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
+    pub fn get_str(&self, key: &str) -> Result<&str> {
+        match self.metadata.get(key) {
+            Some(MetadataValue::String(s)) => Ok(s.as_str()),
+            _ => Err(format!("metadata at key {key} does not contain a string").into())
+        }
+    }
+
+    pub fn get_u32(&self, key: &str) -> Result<u32> {
+        match self.metadata.get(key) {
+            Some(MetadataValue::Uint32(v)) => Ok(*v),
+            _ => Err(format!("metadata at key {key} does not contain a u32").into())
+        }
+    }
+
+    pub fn get_f32(&self, key: &str) -> Result<f32> {
+        match self.metadata.get(key) {
+            Some(MetadataValue::Float32(f)) => Ok(*f),
+            _ => Err(format!("metadata at key {key} does not contain a f32").into())
+        }
+    }
+
+    pub fn get_string_array(&self, key: &str) -> Result<Vec<&str>> {
+        match self.metadata.get(key) {
+            Some(MetadataValue::Array(items)) => {
+                let strings: Result<Vec<&str>> = items
+                    .iter()
+                    .map(|v| match v {
+                        MetadataValue::String(s) => Ok(s.as_str()),
+                        _ => Err("expected MetadataValue::String".into()),
+                    })
+                    .collect();
+
+                strings
+            }
+            _ => Err(format!("metadata at key {key} is not a string array").into())
+        }
+    }
+
     pub fn tensor_f32(&self, name: &str) -> Result<&[f32]> {
         let info = self.tensors.get(name);
         if info.is_none() {
