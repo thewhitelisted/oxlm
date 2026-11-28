@@ -109,10 +109,14 @@ pub fn open(path: &str) -> Result<GgufFile> {
         Mmap::map(&file)
     }?;
     let mut reader = ByteReader::new(&mmap);
-    let _first_four = reader.read_bytes(4)?;
+    let first_four = reader.read_bytes(4)?;
     let version = reader.read_u32()?;
     let tensor_count = reader.read_u64()?;
     let metadata_kv_count = reader.read_u64()?;
+
+    if first_four != b"GGUF" || version != 3 {
+        return Err("bad header".into());
+    }
 
     Ok(GgufFile { mmap, version, tensor_count, metadata_kv_count })
 }
