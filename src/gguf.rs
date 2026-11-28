@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::error;
+use std::collections::HashMap;
 use memmap2::Mmap;
 
 // for consistency and easy to use too
@@ -77,12 +78,12 @@ impl<'a> ByteReader<'a> {
                 1 => MetadataValue::Bool(true),
                 _ => return Err("invalid read".into())
             },
-            8 => MetadataValue::String(self.read_string()?.to_string()),
+            8 => MetadataValue::String(self.read_string()?),
             9 => {
                 let elem_type = self.read_u32()?;
                 let count = usize::try_from(self.read_u64()?)?;
                 let mut elements = Vec::new();
-                for i in 0..count {
+                for _ in 0..count {
                     elements.push(self.read_metadata_value(elem_type)?);
                 }
                 MetadataValue::Array(elements)
@@ -96,11 +97,21 @@ impl<'a> ByteReader<'a> {
     }
 }
 
+#[derive(Debug)]
+pub struct TensorInfo {
+    pub dims: Vec<u64>,
+    pub ggml_type: u32,
+    pub offset: u64
+}
+
 pub struct GgufFile {
     mmap: Mmap,
     pub version: u32,
     pub tensor_count: u64,
-    pub metadata_kv_count: u64
+    pub metadata_kv_count: u64,
+    pub metadata: HashMap<String, MetadataValue>,
+    pub tensors: HashMap<String, TensorInfo>,
+    pub data_offset: usize
 }
 
 pub fn open(path: &str) -> Result<GgufFile> {
@@ -111,12 +122,45 @@ pub fn open(path: &str) -> Result<GgufFile> {
     let mut reader = ByteReader::new(&mmap);
     let first_four = reader.read_bytes(4)?;
     let version = reader.read_u32()?;
-    let tensor_count = reader.read_u64()?;
-    let metadata_kv_count = reader.read_u64()?;
 
     if first_four != b"GGUF" || version != 3 {
         return Err("bad header".into());
     }
 
-    Ok(GgufFile { mmap, version, tensor_count, metadata_kv_count })
+    let tensor_count = reader.read_u64()?;
+    let metadata_kv_count = reader.read_u64()?;
+
+    let mut metadata = HashMap::new();
+    for _ in 0..metadata_kv_count {
+        let key = reader.read_string()?;
+        let val_type = reader.read_u32()?;
+        let val = reader.read_metadata_value(val_type)?;
+        metadata.insert(key, val);
+    }
+
+    let mut tensors = HashMap::new();
+    for _ in 0..tensor_count {
+        let name = reader.read_string()?;
+        let n_dims = reader.read_u32()?;
+        let mut dims = Vec::new();
+        for _ in 0..n_dims {
+            let val = reader.read_u64()?;
+            dims.push(val);
+        }
+        let ggml_type = reader.read_u32()?;
+        let offset = reader.read_u64()?;
+        tensors.insert(name, TensorInfo { dims, ggml_type, offset });
+    }
+
+    let mut alignment = 32usize;
+    if let Some(MetadataValue::Uint32(a)) = metadata.get("general.alignment") {
+        if !alignment.is_power_of_two() {
+            return Err("bad alignment".into());
+        }
+        alignment = *a as usize;
+    } 
+
+    let data_offset = ((reader.pos + alignment - 1) / alignment) * alignment;
+
+    Ok(GgufFile { mmap, version, tensor_count, metadata_kv_count, metadata, tensors, data_offset })
 }
