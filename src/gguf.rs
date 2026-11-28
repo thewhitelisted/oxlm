@@ -114,6 +114,56 @@ pub struct GgufFile {
     pub data_offset: usize
 }
 
+impl GgufFile {
+    pub fn tensor_f32(&self, name: &str) -> Result<&[f32]> {
+        let info = self.tensors.get(name);
+        if info.is_none() {
+            return Err("bad tensor name input".into());
+        }
+        let tensor = info.unwrap();
+        if tensor.ggml_type != 0 {
+            return Err(format!("ggml_type needs to be 0 instead of {}", tensor.ggml_type).into());
+        }
+
+        // iterate through dimensions and check product it. then checkmul by bytesize of f32
+        let num_elems = tensor.dims
+            .iter()
+            .try_fold(1usize, |acc, &d| {
+                let d_usize = usize::try_from(d).ok()?;
+                acc.checked_mul(d_usize)
+            })
+            .ok_or("dimension overflowed usize")?;
+
+        let byte_len = num_elems
+            .checked_mul(size_of::<f32>())
+            .ok_or("byte length overflowed usize")?;
+
+        let start = self.data_offset + usize::try_from(tensor.offset)?;
+        let end = start + byte_len;
+
+        if end > self.mmap.len() {
+            return Err("tensor data extends past eof".into());
+        }
+
+        let bytes = &self.mmap[start..end];
+
+        // verify that endian is little-endian
+        assert!(cfg!(target_endian = "little"), "target endian is not little");
+
+        // every 4-byte bit pattern is a valid IEEE-754 f32, bytes is live for &self,
+        // and align_to guarantee alignment for floats
+        let (prefix, floats, suffix) = unsafe {
+            bytes.align_to::<f32>()
+        };
+
+        if !prefix.is_empty() || !suffix.is_empty() {
+            return Err("tensor is not 4-byte aligned".into());
+        }
+
+        return Ok(floats);
+    }
+}
+
 pub fn open(path: &str) -> Result<GgufFile> {
     let file = File::open(path)?;
     let mmap = unsafe{
@@ -154,13 +204,44 @@ pub fn open(path: &str) -> Result<GgufFile> {
 
     let mut alignment = 32usize;
     if let Some(MetadataValue::Uint32(a)) = metadata.get("general.alignment") {
+        alignment = *a as usize;
         if !alignment.is_power_of_two() {
             return Err("bad alignment".into());
         }
-        alignment = *a as usize;
     } 
 
     let data_offset = ((reader.pos + alignment - 1) / alignment) * alignment;
 
     Ok(GgufFile { mmap, version, tensor_count, metadata_kv_count, metadata, tensors, data_offset })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn killer_exit_gate() -> Result<()> {
+        let model = open("models/smollm2-135m-f32.gguf").unwrap();
+        let tensor = model.tensor_f32("token_embd.weight")?;
+        let row = &tensor[504 * 576..505 * 576];
+        let file = std::fs::read("oracle_dumps/embd.bin")?;
+        let oracle: Vec<f32> = file
+            .chunks_exact(4)
+            .take(576)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+
+        let max_abs_diff = row
+            .iter()
+            .zip(oracle.iter())
+            .map(|(a,b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+
+        assert!(
+            max_abs_diff < 1e-5,
+            "max_abs_diff too large: {}",
+            max_abs_diff
+        );
+        Ok(())
+    }
 }
